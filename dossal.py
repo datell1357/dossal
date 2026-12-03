@@ -25,13 +25,11 @@ Targets are local only. JSON stats output. Multi-mode: --mode http,h2,udp
 """
 import multiprocessing as _mp_module
 import atexit as _atexit
-# v15.10: spawn 자식 프로세스가 GUI 모듈(__main__)을 재import하지 않도록
-# _mp_module.freeze_support()를 import 시점에 한 번만 호출.
-# (GUI에서 "실행창 하나 더 뜬다" 버그의 근본 원인)
-try:
-    _mp_module.freeze_support()
-except Exception:
-    pass
+# v15.12: freeze_support()는 import 시점이 아니라 __main__ 가드에서 호출.
+# (frozen spawn 자식이 import dossal 도중 L32에서 freeze_support->spawn_main으로
+#  빠져나가면 dossal 모듈이 부분초기화 상태로 남아서 pickled 태스크가
+#  dossal._mp_http_send 등 후반기 워커 함수를 찾지 못해 16워커 전부
+#  AttributeError -> 0/0/0. v15.11 버그 근본 원인)
 import asyncio, ssl, socket, json, math, struct, random, time, argparse, signal, sys, base64, os, logging, threading
 from urllib.parse import urlparse
 logging.getLogger('asyncio').setLevel(logging.CRITICAL)
@@ -906,7 +904,7 @@ from h2.config import H2Configuration
 from h2.events import ResponseReceived, DataReceived
 from h2.exceptions import FlowControlError  # v13.1: gRPC flow control 대응
 
-VERSION = "15.11"
+VERSION = "15.12.1"
 
 # ── TCP/IP checksum ──────────────────────────────────────────────
 def _tcp_checksum(src, dst, sport, dport, seq, ack, flags, payload=b""):
@@ -3320,10 +3318,21 @@ async def run(modes, url, conns, duration, stats, payload_size, args=None, mode_
             eff_conns = 1  # multiproc modes: 1 worker (procs controlled by --threads)
         for i in range(eff_conns):
             workers.append(asyncio.create_task(worker_fn(i, url, stats, duration, stop, pl)))
+    # v15.12.1: 외부 gather 타임아웃을 내부 _wait_pool(duration+15)보다 커야 함.
+    # 이전 duration+5는 느린 멀티프로세스 워커를 pool 결과 집계 전에 cancel시켜
+    # victim엔 실제 트래픽이 전달됐는데 리포트 0/0/0이 되는 경쟁 상태였음
+    # (2026-12-04 동일 프로세스 2차 실행: victim 6,377 수신 vs 리포트 0).
+    worker_results = None
     try:
-        await asyncio.wait_for(asyncio.gather(*workers, return_exceptions=True), timeout=duration + 5)
-    except (asyncio.TimeoutError, Exception):
-        pass
+        worker_results = await asyncio.wait_for(
+            asyncio.gather(*workers, return_exceptions=True), timeout=duration + 20)
+    except asyncio.TimeoutError:
+        print(f"[run] v15.12.1: outer timeout {duration + 20}s hit — pool results may be unaggregated", file=sys.stderr, flush=True)
+    except Exception as _e:
+        print(f"[run] gather exc: {_e!r}", file=sys.stderr, flush=True)
+    for _wi, _wr in enumerate(worker_results or []):
+        if isinstance(_wr, Exception):
+            print(f"[run] WORKER_EXC[{_wi}]: {_wr!r}", file=sys.stderr, flush=True)
     stop.set()
     if not task.done():
         task.cancel()
@@ -4131,6 +4140,13 @@ def _generate_report(path, report, args):
     print(f"\nReport: {path}")
 
 if __name__ == "__main__":
+    # v15.12: freeze_support() — import dossal 완결 이후, main() 이전.
+    # frozen spawn 자식은 이 시점에 __mp_main__로 주체 스크립트를 재실행하므로
+    # dossal 모듈이 완전히 로드된 뒤에야 spawn_main -> _fixup_main이 안전하게 동작.
+    try:
+        _mp_module.freeze_support()
+    except Exception:
+        pass
     main()
 
 def _build_arg_parser():
@@ -4191,6 +4207,40 @@ def run_from_argv(argv):
     """
     import io
     from contextlib import redirect_stdout, redirect_stderr
+    # === INSTRUMENT (frozen exe 0/0/0 debug) ===
+    import traceback as _tb
+    _DBG = None
+    try:
+        if getattr(sys, 'frozen', False):
+            # onefile: dossal.py is in _MEIPASS temp (cleaned on exit) -> write next to exe
+            try:
+                _dbg_dir = os.path.dirname(sys.executable)
+            except Exception:
+                _dbg_dir = None
+        else:
+            _dbg_dir = os.path.dirname(os.path.abspath(__file__))
+        if _dbg_dir and os.path.isdir(_dbg_dir):
+            _DBG = os.path.join(_dbg_dir, 'dossal_debug.log')
+    except Exception:
+        _DBG = None
+    if _DBG is None:
+        # stable fallback known to exist on the VM
+        _DBG = r'C:\dossal\dossal_debug.log'
+    try:
+        with open(_DBG, 'w') as _f:
+            _f.write("RUN_START argv=%r frozen=%r thread=%s pid=%d\n" % (
+                argv, getattr(sys, 'frozen', False),
+                threading.current_thread().name if threading else '?', os.getpid()))
+    except Exception:
+        _DBG = None
+    def _dbg(msg):
+        if _DBG:
+            try:
+                with open(_DBG, 'a') as _f:
+                    _f.write(msg + '\n'); _f.flush()
+            except Exception:
+                pass
+    # === END INSTRUMENT ===
     stdout_buf = io.StringIO()
     stderr_buf = io.StringIO()
     
@@ -4207,7 +4257,7 @@ def run_from_argv(argv):
             if not args.url and args.targets:
                 args.url = args.targets.split(',')[0].strip()
             if not args.url:
-                return {}
+                _dbg("RET_no_url"); return {}
             
             # combo 처리
             COMBOS = {
@@ -4267,7 +4317,7 @@ def run_from_argv(argv):
             
             for m in modes:
                 if m not in WORKERS:
-                    return {}
+                    _dbg("RET_bad_mode %s" % m); return {}
             
             # Intensity
             _INTENSITY = {"light": 10, "balanced": 50, "max": 400}
@@ -4357,13 +4407,21 @@ def run_from_argv(argv):
                 return report
             
             report = asyncio.run(_run_attack())
+            _dbg("AIO_DONE report_is_none=%s report_keys=%s req=%s rps=%s" % (
+                report is None,
+                sorted(report.keys()) if isinstance(report, dict) else type(report).__name__,
+                report.get('requests') if isinstance(report, dict) else '?',
+                report.get('rps') if isinstance(report, dict) else '?'))
             return report if report else {}
-            
+            _dbg("UNREACHABLE")
+    
     except SystemExit:
-        return {}
+        _dbg("RET_SystemExit"); return {}
     except Exception:
         import traceback
+        _tb_text = traceback.format_exc()
         traceback.print_exc(file=stderr_buf)
+        _dbg("EXC_TRACEBACK:\n" + _tb_text)
         return {}
     finally:
         sys.argv = old_argv

@@ -30,7 +30,7 @@ class DossalGUI:
     def __init__(self, root):
         """dossal GUI 초기화 (tkinter)."""
         self.root = root
-        root.title("dossal v15.11 — 종합 DoS 공격 도구")
+        root.title(f"dossal v{getattr(dossal, 'VERSION', '15.12.1')} — 종합 DoS 공격 도구")
         root.geometry("900x800")
         root.resizable(True, True)
         
@@ -889,6 +889,16 @@ class DossalGUI:
 
 def main():
     """dossal_gui 메인 진입점 (tkinter 루프)."""
+    # v15.12: freeze_support() — import dossal 완결 이후, Tk 창 생성 이전.
+    # frozen spawn 자식은 이 시점에 main 스크립트를 재실행: import dossal이
+    # 완결된 뒤 freeze_support()->spawn_main()이 워커를 수행하고 sys.exit()한다.
+    # (v15.11: dossal.py import 시점에 호출 → dossal 부분초기화 상태에서
+    #  spawn_main 실행 → _mp_http_send AttributeError → 0/0/0)
+    try:
+        import multiprocessing as _mp
+        _mp.freeze_support()
+    except Exception:
+        pass
     root = tk.Tk()
     app = DossalGUI(root)
     root.mainloop()
