@@ -904,7 +904,7 @@ from h2.config import H2Configuration
 from h2.events import ResponseReceived, DataReceived
 from h2.exceptions import FlowControlError  # v13.1: gRPC flow control 대응
 
-VERSION = "15.12.1"
+VERSION = "15.13"
 
 # ── TCP/IP checksum ──────────────────────────────────────────────
 def _tcp_checksum(src, dst, sport, dport, seq, ack, flags, payload=b""):
@@ -3091,6 +3091,7 @@ async def fin_worker(name, url, stats, duration, stop, payload_size=0):
 async def slowloris_worker(name, url, stats, duration, stop, payload_size=0):
     """Slowloris 워커: TCP 연결 유지 + 느린 헤더 드립"""
     host, port, path = parse_http(url)
+    writer = None
     try:
         reader, writer = await asyncio.open_connection(host, port)
         # Send first partial header line
@@ -3109,12 +3110,15 @@ async def slowloris_worker(name, url, stats, duration, stop, payload_size=0):
     except Exception:
         pass
     finally:
-        if writer.transport:
-            writer.transport.close()
-        try:
-            await writer.wait_closed()
-        except Exception:
-            pass
+        # v15.13: open_connection 실패 시 writer 미바인딩 → UnboundLocalError 가드
+        if writer is not None:
+            if writer.transport:
+                writer.transport.close()
+            try:
+                await writer.wait_closed()
+            except Exception:
+                pass
+
 
 # ── Mode registry ─────────────────────────────────────────────────
 WORKERS = {
@@ -3318,16 +3322,24 @@ async def run(modes, url, conns, duration, stats, payload_size, args=None, mode_
             eff_conns = 1  # multiproc modes: 1 worker (procs controlled by --threads)
         for i in range(eff_conns):
             workers.append(asyncio.create_task(worker_fn(i, url, stats, duration, stop, pl)))
-    # v15.12.1: 외부 gather 타임아웃을 내부 _wait_pool(duration+15)보다 커야 함.
-    # 이전 duration+5는 느린 멀티프로세스 워커를 pool 결과 집계 전에 cancel시켜
-    # victim엔 실제 트래픽이 전달됐는데 리포트 0/0/0이 되는 경쟁 상태였음
-    # (2026-12-04 동일 프로세스 2차 실행: victim 6,377 수신 vs 리포트 0).
+    # v15.12.1: 외부 gather 타임아웃이 내부 _wait_pool(duration+15)보다 커야 함.
+    # v15.13: SUPER(21모드, 17개 pool 워커 × n_procs spawn 자식)에서 ctx.Pool()
+    # 생성이 이벤트 루프 위에서 직렬로 일어나서 느린 VM에서는 spawn 시작 자체가
+    # duration+20s를 초과 → pool 결과 merge 전에 outer timeout 발화 →
+    # victim엔 트래픽 전달(32,894)인데 리포트 0/0/err39 (2026-12-04 VM 실측).
+    # pool 워커당 8s spawn headroom으로 timeout 확장. 빠른 머신은 모든 워커가
+    # timeout 전에 끝내므로 gather가 즉시 반환 (penalty 없음).
+    # (MULTIPROC_MODES는 예산 분배용이라 httpsmp/grpcmp 누락 — 실제 ctx.Pool()
+    #  생성하는 17개 워커 기준으로 count)
+    _POOL_WORKERS = {'httpsmp','udp','quic','syn','rst','fin','synack','tcp','raw','wsm','h2mp','h3mp','grpcmp','dns','icmp','ssdp','ntp','memcached'}
+    n_pool = sum(1 for m in modes if m in _POOL_WORKERS)
+    outer_timeout = duration + 20 + 8 * n_pool
     worker_results = None
     try:
         worker_results = await asyncio.wait_for(
-            asyncio.gather(*workers, return_exceptions=True), timeout=duration + 20)
+            asyncio.gather(*workers, return_exceptions=True), timeout=outer_timeout)
     except asyncio.TimeoutError:
-        print(f"[run] v15.12.1: outer timeout {duration + 20}s hit — pool results may be unaggregated", file=sys.stderr, flush=True)
+        print(f"[run] v15.13: outer timeout {outer_timeout:.0f}s hit — pool results may be unaggregated", file=sys.stderr, flush=True)
     except Exception as _e:
         print(f"[run] gather exc: {_e!r}", file=sys.stderr, flush=True)
     for _wi, _wr in enumerate(worker_results or []):
